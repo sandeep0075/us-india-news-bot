@@ -2,9 +2,13 @@ import json
 import os
 import re
 import smtplib
+import subprocess
+import time
+import hashlib
 from datetime import datetime
 from email.message import EmailMessage
 import feedparser
+import requests
 from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
@@ -285,6 +289,110 @@ def send_email(image_path, title, link):
         smtp.send_message(msg)
 
 
+def create_reel(image_path, music_path, output_path="digest.mp4", duration=30):
+    if not os.path.exists(music_path):
+        raise FileNotFoundError(f"Reel music file not found: {music_path}")
+
+    command = [
+        "ffmpeg",
+        "-y",
+        "-loop", "1",
+        "-i", image_path,
+        "-stream_loop", "-1",
+        "-i", music_path,
+        "-t", str(duration),
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,format=yuv420p",
+        "-af", "volume=0.25",
+        "-r", "30",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-movflags", "+faststart",
+        "-shortest",
+        output_path,
+    ]
+    subprocess.run(command, check=True, capture_output=True)
+    return output_path
+
+
+def upload_reel_to_cloudinary(video_path):
+    required = ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET")
+    missing = [name for name in required if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError(f"Missing Cloudinary environment variables: {', '.join(missing)}")
+
+    timestamp = str(int(time.time()))
+    signature_text = f"folder=instagram_reels&timestamp={timestamp}{os.environ['CLOUDINARY_API_SECRET']}"
+    signature = hashlib.sha1(signature_text.encode()).hexdigest()
+
+    with open(video_path, "rb") as video:
+        response = requests.post(
+            f"https://api.cloudinary.com/v1_1/{os.environ['CLOUDINARY_CLOUD_NAME']}/video/upload",
+            data={
+                "api_key": os.environ["CLOUDINARY_API_KEY"],
+                "timestamp": timestamp,
+                "folder": "instagram_reels",
+                "signature": signature,
+            },
+            files={"file": video},
+            timeout=120,
+        )
+    response.raise_for_status()
+    return response.json()["secure_url"]
+
+
+def publish_instagram_reel(video_url, caption):
+    required = ("INSTAGRAM_BUSINESS_ACCOUNT_ID", "INSTAGRAM_ACCESS_TOKEN")
+    missing = [name for name in required if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError(f"Missing Instagram environment variables: {', '.join(missing)}")
+
+    api_version = os.environ.get("INSTAGRAM_GRAPH_API_VERSION", "v24.0")
+    account_id = os.environ["INSTAGRAM_BUSINESS_ACCOUNT_ID"]
+    access_token = os.environ["INSTAGRAM_ACCESS_TOKEN"]
+    base_url = f"https://graph.facebook.com/{api_version}/{account_id}"
+
+    response = requests.post(
+        f"{base_url}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": access_token,
+        },
+        timeout=60,
+    )
+    response.raise_for_status()
+    container_id = response.json()["id"]
+
+    for _ in range(30):
+        status_response = requests.get(
+            f"https://graph.facebook.com/{api_version}/{container_id}",
+            params={"fields": "status_code", "access_token": access_token},
+            timeout=60,
+        )
+        status_response.raise_for_status()
+        status = status_response.json().get("status_code")
+        if status == "FINISHED":
+            break
+        if status == "ERROR":
+            raise RuntimeError(f"Instagram could not process the Reel: {status_response.text}")
+        time.sleep(10)
+    else:
+        raise TimeoutError("Instagram did not finish processing the Reel within 5 minutes.")
+
+    publish_response = requests.post(
+        f"{base_url}/media_publish",
+        data={"creation_id": container_id, "access_token": access_token},
+        timeout=60,
+    )
+    publish_response.raise_for_status()
+    return publish_response.json()
+
+
 if __name__ == "__main__":
     seen = load_seen()
     story = fetch_top_new_story(seen)
@@ -296,6 +404,22 @@ if __name__ == "__main__":
         structured = analyze_story_with_llm(story)
         render_infographic(structured, "digest.png")
         send_email("digest.png", story["title"], story["link"])
+
+        if os.environ.get("POST_TO_INSTAGRAM", "false").lower() == "true":
+            reel_path = create_reel(
+                "digest.png",
+                os.environ.get("REEL_MUSIC_PATH", "assets/background.mp3"),
+            )
+            reel_url = upload_reel_to_cloudinary(reel_path)
+            caption = (
+                f"{structured['main_headline']} — US–India news update.\n\n"
+                f"{story['title']}\n\n"
+                f"Source: {story['link']}\n\n"
+                "#USIndiaNews #IndianAmericans #Immigration #BreakingNews"
+            )
+            publish_result = publish_instagram_reel(reel_url, caption)
+            print(f"Instagram Reel published: {publish_result}")
+
         seen.append(story["title"])
         save_seen(seen)
-        print("Digest image emailed and story marked as seen.")
+        print("Digest image emailed, Reel handled, and story marked as seen.")
